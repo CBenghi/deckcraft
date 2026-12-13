@@ -487,8 +487,14 @@ pub fn adopt(doc: &mut Presentation, rev: &Presentation, slide: &Slide, replacin
         }
     }
     match replacing {
-        Some(id) => sl.id = id,
+        // The accepted slide takes the place, and so the p:sldId, of the one it replaces; an added
+        // slide is new to this file.
+        Some(id) => {
+            sl.id = id;
+            sl.file_id = doc.slides.iter().find(|s| s.id == id).and_then(|s| s.file_id);
+        }
         None => {
+            sl.file_id = None;
             if doc.slides.iter().any(|s| s.id == sl.id) || sl.id.0 == 0 {
                 sl.id = SlideId(doc.alloc_id().ok_or_else(|| crate::cmd::bad("review.accept", crate::cmd::NO_ID_SPACE))?);
             }

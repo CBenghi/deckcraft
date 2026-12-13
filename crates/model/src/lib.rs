@@ -626,6 +626,11 @@ pub struct Comment {
 #[serde(default, rename_all = "camelCase")]
 pub struct Slide {
     pub id: SlideId,
+    /// The `p:sldId` the slide was read from a PPTX file with, so a save keeps it and tools that
+    /// key slides on it find them again. None for a slide made or copied here: the writer gives it
+    /// an unused one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u32>,
     pub layout: LayoutId,
     pub name: String,
     pub shapes: Vec<Shape>,
@@ -656,6 +661,7 @@ impl Default for Slide {
     fn default() -> Self {
         Slide {
             id: SlideId(0),
+            file_id: None,
             layout: LayoutId(0),
             name: String::new(),
             shapes: vec![],
