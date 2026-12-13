@@ -333,8 +333,9 @@ fn notes_master_or_default(pres: &Presentation) -> std::borrow::Cow<'_, deckcraf
 /// Slide `i`'s notes laid out for notes pages of `paper`, one entry per page (empty when the
 /// slide has no notes): the notes master's body placeholder with the notes in it, so the text
 /// takes its own formatting over the notes master's text styles. A notes box that shrinks text
-/// on overflow (the notes slide's own setting, else the notes master's) is fitted to the box;
-/// otherwise text past the box continues on extra pages, from the top of the page.
+/// on overflow (the notes slide's own setting, else the notes master's) is fitted to the box.
+/// Otherwise, or when even the smallest scale does not fit, text past the box continues on extra
+/// pages, from the top of the page.
 fn notes_pages(pres: &Presentation, i: usize, paper: (f64, f64)) -> Vec<PlacedText> {
     use deckcraft_model::text::{Anchor, AutoFit};
     use deckcraft_model::{PhType, Placeholder, Shape};
@@ -383,11 +384,14 @@ fn notes_pages(pres: &Presentation, i: usize, paper: (f64, f64)) -> Vec<PlacedTe
     };
     let first = lay(&shape, &body, h);
     let columns = first.lines.iter().any(|l| l.column > 0);
-    if shrink || !first.overflow || first.rotation != 0.0 || columns {
+    if !first.overflow || first.rotation != 0.0 || columns {
         return vec![PlacedText { transform: at(area.x0, area.y0, h, first.rotation), layout: first, body }];
     }
-    // Overflowing: set at the top of a box tall enough for all of it, then cut into pages.
+    // Overflowing: set at the top of a box tall enough for all of it, then cut into pages. Notes
+    // that overflow even at the smallest shrink continue too, at full size, rather than run off
+    // the page.
     body.body.anchor = Some(Anchor::Top);
+    body.body.autofit = Some(AutoFit::None);
     shape.text = Some(body.clone());
     let tall_h = first.content_height.max(h) + h;
     let tall = lay(&shape, &body, tall_h);
@@ -399,16 +403,23 @@ fn notes_pages(pres: &Presentation, i: usize, paper: (f64, f64)) -> Vec<PlacedTe
     // Per page: the layout y where it starts and how far its text moves up.
     let mut cuts = vec![(f64::NEG_INFINITY, 0.0)];
     let (mut page_top, mut limit) = (inner.y0, inner.y1);
+    // Where the notes stop when they would need more pages than the cap allows.
+    let mut end = f64::INFINITY;
     for l in &tall.lines {
         if l.bottom > limit + 0.01 && l.top > page_top + 0.01 {
             if cuts.len() >= MAX_NOTES_PAGES {
+                end = l.top;
                 break;
             }
             (page_top, limit) = (l.top, l.top + more_h);
             cuts.push((l.top, l.top - inner.y0));
         }
     }
-    let page_of = |y: f64| cuts.iter().rposition(|c| c.0 <= y).unwrap_or(0);
+    if end.is_finite() {
+        log::warn!("pdf: slide {}'s notes need more than {MAX_NOTES_PAGES} pages; the rest is left out", i + 1);
+    }
+    // The page a run or decoration at layout y goes on; None past the cap.
+    let page_of = |y: f64| (y < end).then(|| cuts.iter().rposition(|c| c.0 <= y).unwrap_or(0));
     // Each page gets the runs and decorations that start on it, handed out once.
     let deckcraft_text::TextLayout { runs, decos, .. } = tall;
     let empty = deckcraft_text::TextLayout {
@@ -422,18 +433,30 @@ fn notes_pages(pres: &Presentation, i: usize, paper: (f64, f64)) -> Vec<PlacedTe
         .enumerate()
         .map(|(p, &(_, dy))| {
             let y = if p == 0 { area.y0 } else { top };
-            PlacedText { transform: at(area.x0, y, tall_h, 0.0) * Affine::translate((0.0, -dy)), layout: empty.clone(), body: body.clone() }
+            let body = deckcraft_model::text::TextBody { body: body.body.clone(), list_style: body.list_style.clone(), paragraphs: Vec::new() };
+            PlacedText { transform: at(area.x0, y, tall_h, 0.0) * Affine::translate((0.0, -dy)), layout: empty.clone(), body }
         })
         .collect();
     for r in runs {
-        let p = r.glyphs.first().map_or(0, |g| page_of(g.2));
-        if let Some(page) = out.get_mut(p) {
+        if let Some(page) = r.glyphs.first().map_or(Some(0), |g| page_of(g.2)).and_then(|p| out.get_mut(p)) {
             page.layout.runs.push(r);
         }
     }
     for d in decos {
-        if let Some(page) = out.get_mut(page_of((d.rect.y0 + d.rect.y1) / 2.0)) {
+        if let Some(page) = page_of((d.rect.y0 + d.rect.y1) / 2.0).and_then(|p| out.get_mut(p)) {
             page.layout.decos.push(d);
+        }
+    }
+    // Each page keeps only the paragraphs it draws, renumbered from its first, not the whole body.
+    for page in &mut out {
+        let paras = page.layout.runs.iter().map(|r| r.para).chain(page.layout.decos.iter().map(|d| d.para));
+        let (lo, hi) = paras.fold((usize::MAX, 0), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        page.body.paragraphs = body.paragraphs.get(lo..=hi).map(<[_]>::to_vec).unwrap_or_default();
+        for r in &mut page.layout.runs {
+            r.para -= lo;
+        }
+        for d in &mut page.layout.decos {
+            d.para -= lo;
         }
     }
     out
