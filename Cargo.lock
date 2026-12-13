@@ -2578,6 +2578,7 @@ name = "deckcraft-pdf"
 version = "0.20.0"
 dependencies = [
  "craft-pdf",
+ "deckcraft-color",
  "deckcraft-fonts",
  "deckcraft-model",
  "deckcraft-render",
