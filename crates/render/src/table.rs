@@ -1,16 +1,14 @@
 //! Tables: cell fills from the table style (or overrides), borders, and cell text.
 
+use crate::canvas::Canvas;
 use deckcraft_color::{ColorTransform, Rgba, SchemeSlot};
+use deckcraft_model::Shape;
 use deckcraft_model::resolve::Ctx;
 use deckcraft_model::style::{ColorRef, Fill};
 use deckcraft_model::table::{Cell, Table, TableBorder, TablePart, TablePartStyle, TableStyleDef};
 use deckcraft_model::text::{Anchor, TextBody, TextDir};
-use deckcraft_model::{Presentation, Shape};
 use deckcraft_text::Fields;
 use kurbo::{Affine, BezPath, Rect, Shape as _};
-use vello_cpu::peniko;
-
-use crate::canvas::Canvas;
 
 use crate::color;
 
@@ -384,19 +382,16 @@ thread_local! {
 }
 
 /// Draws the table; returns the box its cells cover (table space), which grows with their text.
-#[allow(clippy::too_many_arguments)]
+/// Picture markers can spill past that box, so report their paint bounds separately.
 pub fn draw(
     ctx: &mut dyn Canvas,
-    pres: &Presentation,
     rctx: &Ctx,
     t: &Table,
     m: Affine,
-    _w: f64,
-    _h: f64,
     fields: &dyn deckcraft_text::Fields,
     editing: bool,
+    mut track_picture_bullet: impl FnMut(Affine, Rect),
 ) -> Option<kurbo::Rect> {
-    let _ = pres;
     let style_def = resolve_style(rctx, t);
     let rects = cell_rects(t, &row_heights_with_def(rctx, style_def, t, fields));
     let covered = rects.iter().map(|(_, _, r)| *r).reduce(|a, b| a.union(b));
@@ -491,8 +486,7 @@ pub fn draw(
         if editing {
             crate::preview_empty_bullets(&mut l);
         }
-        crate::draw_layout(ctx, &l, *rect, m);
-        let _ = peniko::Fill::NonZero;
+        crate::text_draw::draw_animated_layout(ctx, &l, *rect, m, &[], 0.0, &mut track_picture_bullet);
     }
     covered
 }
