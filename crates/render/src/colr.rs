@@ -22,6 +22,11 @@ pub(super) struct Colors {
     pub desaturation: f64,
 }
 
+/// Does `gid` of `face` have a colour version?
+pub fn has_color(face: &FontFace, gid: u32) -> bool {
+    face.skrifa().is_some_and(|font| font.color_glyphs().get(GlyphId::new(gid)).is_some())
+}
+
 /// Paint `gid` of `face` as a colour glyph, its origin mapped by `at` (y down, points) at `scale`
 /// points per font unit.
 /// False when the glyph has no colour version, so the caller draws the plain outline.

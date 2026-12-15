@@ -1,7 +1,8 @@
 use super::geometry::{blur, color, pre_translate, scale_of};
 use super::opts::{ParaState, ShapeState};
+use super::slide::color_glyph;
 use super::{
-    Affine, Arc, BezPath, Ctx, FontDb, HashMap, Opts, PhType, Rect, RenderContext, Rgba, Shape, TextBody, Vec2, colr, paint, peniko, resolve,
+    Affine, Arc, BezPath, Canvas, Ctx, FontDb, HashMap, Opts, Paint, PhType, Rect, RenderContext, Rgba, Shape, TextBody, Vec2, canvas, paint, resolve,
 };
 
 /// The prompt shown in an empty placeholder, formatted like its content would be.
@@ -64,7 +65,7 @@ pub(crate) fn glyph(face: &deckcraft_fonts::FontFace, gid: u32) -> Arc<BezPath> 
 }
 
 /// Draw a text body into shape space `m` within the text rect `opts.rect`.
-pub fn draw_text(ctx: &mut RenderContext, rctx: &Ctx, s: &Shape, body: &TextBody, m: Affine, opts: &Opts) {
+pub fn draw_text(ctx: &mut dyn Canvas, rctx: &Ctx, s: &Shape, body: &TextBody, m: Affine, opts: &Opts) {
     let l = deckcraft_text::layout(rctx, s, body, opts);
     draw_layout(ctx, &l, opts.rect, m);
 }
@@ -107,7 +108,7 @@ pub fn text_warp(rctx: &Ctx, s: &Shape, tr: Rect) -> Option<deckcraft_geom::warp
 }
 
 /// Draw an already laid-out text block.
-pub fn draw_layout(ctx: &mut RenderContext, l: &deckcraft_text::TextLayout, tr: Rect, m: Affine) {
+pub fn draw_layout(ctx: &mut dyn Canvas, l: &deckcraft_text::TextLayout, tr: Rect, m: Affine) {
     draw_layout_with(ctx, l, tr, m, &[]);
 }
 
@@ -157,7 +158,7 @@ fn combined_desaturation(shape: f64, paragraph: f64) -> f64 {
 
 /// Paint raster list markers in their laid-out rectangles and report the ones that draw.
 pub(crate) fn draw_picture_bullets(
-    ctx: &mut RenderContext,
+    ctx: &mut dyn Canvas,
     l: &deckcraft_text::TextLayout,
     m: Affine,
     para: impl Fn(usize) -> ParaState,
@@ -177,13 +178,13 @@ pub(crate) fn draw_picture_bullets(
 }
 
 /// Draw a laid-out text block with per-paragraph animation states.
-pub fn draw_layout_with(ctx: &mut RenderContext, l: &deckcraft_text::TextLayout, tr: Rect, m: Affine, paras: &[(usize, ParaState)]) {
+pub fn draw_layout_with(ctx: &mut dyn Canvas, l: &deckcraft_text::TextLayout, tr: Rect, m: Affine, paras: &[(usize, ParaState)]) {
     draw_animated_layout(ctx, l, tr, m, paras, 0.0, |_, _| {});
 }
 
 /// The layout already carries animated text colours; pass the same amount to any glyph's own palette.
 pub(crate) fn draw_animated_layout(
-    ctx: &mut RenderContext,
+    ctx: &mut dyn Canvas,
     l: &deckcraft_text::TextLayout,
     tr: Rect,
     m: Affine,
@@ -194,7 +195,7 @@ pub(crate) fn draw_animated_layout(
     let para = |i: usize| paras.iter().find(|(p, _)| *p == i).map(|(_, s)| *s).unwrap_or_default();
     let m = text_transform(m, tr, l.rotation);
     let lines_of = LineIndex::new(l);
-    let deco = |ctx: &mut RenderContext, d: &deckcraft_text::Deco| {
+    let deco = |ctx: &mut dyn Canvas, d: &deckcraft_text::Deco| {
         let ps = para(d.para);
         if !ps.visible || ps.opacity <= 0.001 {
             return;
@@ -226,9 +227,21 @@ pub(crate) fn draw_animated_layout(
         }
         let m = m * Affine::translate(ps.offset);
         let desaturation = combined_desaturation(text_desaturation, ps.text_desaturation);
+        // Vector canvases draw plain runs as real text; gradient fills and colour glyphs (emoji)
+        // are drawn below, glyph by glyph, gradient runs over invisible text.
+        let text = l.texts.get(run.para).map_or("", String::as_str);
+        if !run.face.is_color() {
+            if run.gradient.is_none() {
+                if ctx.glyph_run(run, text, m, ps.opacity) {
+                    continue;
+                }
+            } else {
+                ctx.invisible_text(run, text, m);
+            }
+        }
         // A gradient fill starts over on every line and spans that line's text (from its top to
         // its bottom, from its first to its last character), as in PowerPoint.
-        let mut grads: Vec<(usize, peniko::Gradient)> = Vec::new();
+        let mut grads: Vec<(usize, Paint)> = Vec::new();
         for (gid, x, y) in &run.glyphs {
             let at = m * glyph_place(run, *gid, *x, *y);
             let Some(g) = run.gradient.as_ref().filter(|g| !g.stops.is_empty()) else {
@@ -258,7 +271,7 @@ pub(crate) fn draw_animated_layout(
 }
 
 /// Renders equation layout items (glyphs, fraction bars, rad lines) onto the canvas.
-fn draw_math_items(ctx: &mut RenderContext, items: &[deckcraft_text::math::MItem], x: f64, base: f64, m: Affine, opacity: f64, screen: bool) {
+fn draw_math_items(ctx: &mut dyn Canvas, items: &[deckcraft_text::math::MItem], x: f64, base: f64, m: Affine, opacity: f64, screen: bool) {
     use deckcraft_text::math::MItem;
     if opacity <= 0.0 {
         return;
@@ -275,7 +288,11 @@ fn draw_math_items(ctx: &mut RenderContext, items: &[deckcraft_text::math::MItem
                 let skew = if *synth_italic { Affine::new([1.0, 0.0, -0.2, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
                 for &(gid, gx, gy) in glyphs {
                     let at = m * Affine::translate((x + f64::from(gx), base - f64::from(gy)));
-                    if f.is_color() && colr::paint(ctx, f, gid, at, k, colr::Colors { foreground: rgba, opacity, desaturation: 0.0 }) {
+                    if f.is_color()
+                        && ctx.raster().is_some_and(|px| {
+                            crate::colr::paint(px, f, gid, at, k, crate::colr::Colors { foreground: rgba, opacity, desaturation: 0.0 })
+                        })
+                    {
                         continue;
                     }
                     let path = glyph(f, gid);
@@ -339,7 +356,7 @@ pub fn render_math_preview(nodes: &[deckcraft_model::math::MNode], display: bool
     let pw = ((w * ppp).round().max(1.0) as u32).min(2048) as u16;
     let ph = ((h * ppp).round().max(1.0) as u32).min(2048) as u16;
     let mut ctx = RenderContext::new_with(pw, ph, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
-    ctx.set_paint(peniko::Color::WHITE);
+    ctx.set_paint(vello_cpu::peniko::Color::WHITE);
     ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(pw), f64::from(ph)));
     let x = f64::from((w - ml.width) * 0.5).max(1.0);
     let total_h = ml.ascent + ml.descent;
@@ -361,7 +378,7 @@ pub(crate) fn glyph_place(run: &deckcraft_text::GlyphRun, gid: u32, x: f64, y: f
 
 /// Fill an underline, strikethrough or highlight with the current paint and transform: its box,
 /// its dashes, or its zigzag stroked.
-pub(crate) fn fill_deco(ctx: &mut RenderContext, d: &deckcraft_text::Deco) {
+pub(crate) fn fill_deco(ctx: &mut dyn Canvas, d: &deckcraft_text::Deco) {
     if let Some((pts, w)) = d.wave() {
         let mut path = BezPath::new();
         for (i, p) in pts.iter().enumerate() {
@@ -488,8 +505,37 @@ enum TextEffect {
     Glow,
 }
 
-/// Draw `run`'s shadow or glow (if it has one) under its glyphs, placed by `m`.
-fn text_effect(ctx: &mut RenderContext, run: &deckcraft_text::GlyphRun, which: TextEffect, m: Affine, opacity: f64) {
+/// Draw `run`'s shadow or glow (if it has one) under its glyphs, placed by `m`. Blurs need pixels:
+/// vector canvases get the effect rasterized over the run's area.
+fn text_effect(ctx: &mut dyn Canvas, run: &deckcraft_text::GlyphRun, which: TextEffect, m: Affine, opacity: f64) {
+    let Some(fx) = run.effects else { return };
+    let reach = match (which, fx.shadow, fx.glow) {
+        (TextEffect::Shadow, Some(s), _) => s.dx.abs() + s.dy.abs() + s.blur * 1.5,
+        (TextEffect::Glow, _, Some((_, r))) => r * 1.5,
+        _ => return,
+    };
+    if let Some(px) = ctx.raster() {
+        text_effect_px(px, run, which, m, opacity);
+        return;
+    }
+    let Some(fb) = ctx.fallback() else { return };
+    let k = run.size / run.face.upem.max(1.0);
+    let skew = if run.fake_italic { Affine::new([1.0, 0.0, -0.2, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
+    let mut area: Option<Rect> = None;
+    for (gid, x, y) in &run.glyphs {
+        let b =
+            (m * glyph_place(run, *gid, *x, *y) * skew * Affine::scale(k)).transform_rect_bbox(kurbo::Shape::bounding_box(&*glyph(&run.face, *gid)));
+        if b.is_finite() {
+            area = Some(area.map_or(b, |a| a.union(b)));
+        }
+    }
+    let Some(area) = area else { return };
+    let pad = (if reach.is_finite() { reach.clamp(0.0, 1.0e4) } else { 0.0 } + 2.0) * scale_of(m);
+    canvas::rasterize(ctx, fb, area.inflate(pad, pad), &mut |v, pre| text_effect_px(v, run, which, pre * m, opacity));
+}
+
+/// [`text_effect`] on the pixel context.
+fn text_effect_px(ctx: &mut RenderContext, run: &deckcraft_text::GlyphRun, which: TextEffect, m: Affine, opacity: f64) {
     let Some(fx) = run.effects else { return };
     let k = run.size / run.face.upem.max(1.0);
     let skew = if run.fake_italic { Affine::new([1.0, 0.0, -0.2, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
@@ -526,19 +572,19 @@ fn text_effect(ctx: &mut RenderContext, run: &deckcraft_text::GlyphRun, which: T
 }
 
 /// Draw glyph `gid` of `run` with its origin (on the baseline) mapped by `at`, faded by `opacity`.
-pub(crate) fn draw_glyph(ctx: &mut RenderContext, run: &deckcraft_text::GlyphRun, gid: u32, at: Affine, opacity: f64) {
+pub(crate) fn draw_glyph(ctx: &mut dyn Canvas, run: &deckcraft_text::GlyphRun, gid: u32, at: Affine, opacity: f64) {
     draw_glyph_with(ctx, run, gid, at, opacity, None, 0.0);
 }
 
 /// [`draw_glyph`], filled with `fill` (a gradient laid out in the text's space, and the map from
 /// the glyph's origin to that space) instead of the run's colour.
 fn draw_glyph_with(
-    ctx: &mut RenderContext,
+    ctx: &mut dyn Canvas,
     run: &deckcraft_text::GlyphRun,
     gid: u32,
     at: Affine,
     opacity: f64,
-    fill: Option<(&peniko::Gradient, Affine)>,
+    fill: Option<(&Paint, Affine)>,
     desaturation: f64,
 ) {
     let alpha = run.alpha * opacity;
@@ -548,11 +594,7 @@ fn draw_glyph_with(
     let k = run.size / run.face.upem.max(1.0);
     // Colour glyphs (emoji) paint their own colours; an outline (text outline effect) still
     // strokes the plain glyph below.
-    if alpha > 0.0
-        && run.outline.is_none()
-        && run.face.is_color()
-        && colr::paint(ctx, &run.face, gid, at, k, colr::Colors { foreground: run.color, opacity: alpha, desaturation })
-    {
+    if alpha > 0.0 && run.outline.is_none() && run.face.is_color() && color_glyph(ctx, run, gid, at, k, alpha, desaturation) {
         return;
     }
     let path = glyph(&run.face, gid);
@@ -564,10 +606,14 @@ fn draw_glyph_with(
     if let Some((g, to_text)) = fill
         && alpha > 0.0
     {
+        // The glyph moved into the text's space, where the gradient is laid out (no paint
+        // transform: vector canvases have none).
+        let mut in_text = (*path).clone();
+        in_text.apply_affine(to_text.inverse() * skew * Affine::scale(k));
+        ctx.set_transform(at * to_text);
         ctx.set_paint(g.clone());
-        ctx.set_paint_transform((skew * Affine::scale(k)).inverse() * to_text);
-        ctx.fill_path(&path);
-        ctx.reset_paint_transform();
+        ctx.fill_path(&in_text);
+        ctx.set_transform(at * skew * Affine::scale(k));
     } else if alpha > 0.0 && run.color.a > 0 {
         ctx.set_paint(color(run.color, alpha));
         ctx.fill_path(&path);

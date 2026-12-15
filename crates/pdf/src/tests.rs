@@ -1,16 +1,15 @@
 use std::sync::Arc;
 
+use super::*;
+use deckcraft_color::Rgba;
+use deckcraft_model::style::{ColorRef, Effects, Fill as ShapeFill, Gradient, GradientShape, GradientStop, PictureFill, Shadow};
+use deckcraft_model::text::{Hyperlink, TextBody};
+use deckcraft_model::{Shape, ShapeId, ShapeKind, Xfrm};
 use std::collections::HashMap;
 
 use deckcraft_fonts::FontDb;
 use deckcraft_render::RenderOpts;
 use kurbo::Rect;
-
-use super::{
-    MAX_RASTER_PIXELS, PAPERS, PageLayout, PdfError, PdfOptions, Presentation, export, fill_clear, glyph_text_ranges, handout_boxes,
-    master_text_pieces, master_texts, notes_frames, notes_slide_box, opaque, paper_size, raster_scale, straight,
-};
-use deckcraft_model::text::TextBody;
 
 fn deck(n: usize) -> Presentation {
     let mut p = deckcraft_model::defaults::new_presentation(None);
@@ -33,23 +32,86 @@ fn opts(layout: PageLayout) -> PdfOptions {
     PdfOptions { layout, dpi: 48.0, ..Default::default() }
 }
 
+fn add(p: &mut Presentation, slide: usize, sh: Shape) {
+    Arc::make_mut(&mut p.slides[slide]).shapes.push(sh);
+}
+
+fn rect(id: u32, x: f64, y: f64, fill: ShapeFill) -> Shape {
+    Shape { id: ShapeId(id), xfrm: Some(Xfrm::new(x, y, 200.0, 100.0)), fill: Some(fill), ..Default::default() }
+}
+
+fn shadow() -> Effects {
+    Effects {
+        outer_shadow: Some(Shadow {
+            color: ColorRef::rgb(Rgba::BLACK),
+            blur: 8.0,
+            dist: 6.0,
+            dir: 45.0,
+            inner: false,
+            sx: 1.0,
+            sy: 1.0,
+            kx: 0.0,
+            ky: 0.0,
+            align: String::new(),
+            rotate_with_shape: false,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A PDF with readable (uncompressed) page contents and text maps.
+fn plain(p: &Presentation, o: &PdfOptions) -> Vec<u8> {
+    export_with(p, o, false).expect("export")
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+fn pages(pdf: &[u8]) -> usize {
+    count(pdf, b"/Type/Page") - count(pdf, b"/Type/Pages")
+}
+
+/// (width, height) of every image XObject, soft masks included.
+fn images(pdf: &[u8]) -> Vec<(u32, u32)> {
+    let num = |d: &[u8], key: &[u8]| -> u32 {
+        let Some(at) = d.windows(key.len()).position(|w| w == key) else { return 0 };
+        d[at + key.len()..]
+            .iter()
+            .skip_while(|c| c.is_ascii_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .fold(0, |n, c| n * 10 + (c - b'0') as u32)
+    };
+    let key = b"/Subtype/Image";
+    let mut out = vec![];
+    for (at, _) in pdf.windows(key.len()).enumerate().filter(|(_, w)| *w == key) {
+        let start = pdf[..at].windows(3).rposition(|w| w == b"obj").unwrap_or(0);
+        let end = at + pdf[at..].windows(6).position(|w| w == b"stream").unwrap_or(0);
+        let d = &pdf[start..end];
+        out.push((num(d, b"/Width"), num(d, b"/Height")));
+    }
+    out
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn exports_slides_notes_and_handouts() {
     let p = deck(5);
-    for layout in [PageLayout::Slides, PageLayout::Notes, PageLayout::Handouts { per_page: 3 }, PageLayout::Handouts { per_page: 6 }] {
-        let bytes = export(&p, &opts(layout)).expect("export");
-        assert!(bytes.starts_with(b"%PDF-"), "{layout:?}");
-        assert!(bytes.len() > 1000);
-        let pdf = hayro_syntax::Pdf::new(bytes.clone()).unwrap();
-        let (pages, size) = match layout {
-            PageLayout::Slides => (5, (960.0, 540.0)),
-            PageLayout::Notes => (5, (612.0, 792.0)),
-            PageLayout::Handouts { per_page: 3 } => (2, (612.0, 792.0)),
-            _ => (1, (612.0, 792.0)),
-        };
-        assert_eq!(pdf.pages().len(), pages);
-        assert!(pdf.pages().iter().all(|page| page.render_dimensions() == size));
+    for vector in [true, false] {
+        for layout in [PageLayout::Slides, PageLayout::Notes, PageLayout::Handouts { per_page: 3 }, PageLayout::Handouts { per_page: 6 }] {
+            let bytes = export(&p, &PdfOptions { vector, ..opts(layout) }).expect("export");
+            assert!(bytes.starts_with(b"%PDF-"), "{layout:?}");
+            assert!(bytes.len() > 1000);
+            let pdf = hayro_syntax::Pdf::new(bytes.clone()).unwrap();
+            let (pages, size) = match layout {
+                PageLayout::Slides => (5, (960.0, 540.0)),
+                PageLayout::Notes => (5, (612.0, 792.0)),
+                PageLayout::Handouts { per_page: 3 } => (2, (612.0, 792.0)),
+                _ => (1, (612.0, 792.0)),
+            };
+            assert_eq!(pdf.pages().len(), pages);
+            assert!(pdf.pages().iter().all(|page| page.render_dimensions() == size));
+        }
     }
 }
 
@@ -66,12 +128,197 @@ fn empty_range_is_an_error() {
 fn hidden_slides_skipped_unless_asked() {
     let mut p = deck(2);
     Arc::make_mut(&mut p.slides[1]).hidden = true;
-    let a = export(&p, &opts(PageLayout::Slides)).unwrap();
-    let b = export(&p, &PdfOptions { include_hidden: true, ..opts(PageLayout::Slides) }).unwrap();
-    assert_eq!(hayro_syntax::Pdf::new(a.clone()).unwrap().pages().len(), 1);
-    assert_eq!(hayro_syntax::Pdf::new(b.clone()).unwrap().pages().len(), 2);
+    for vector in [true, false] {
+        let a = plain(&p, &PdfOptions { vector, ..opts(PageLayout::Slides) });
+        let b = plain(&p, &PdfOptions { vector, include_hidden: true, ..opts(PageLayout::Slides) });
+        assert_eq!(pages(&a), 1, "vector {vector}");
+        assert_eq!(pages(&b), 2, "vector {vector}");
+    }
     let ranged = export(&p, &PdfOptions { slides: Some(vec![1, 0, 9]), ..opts(PageLayout::Slides) }).unwrap();
-    assert_eq!(hayro_syntax::Pdf::new(ranged.clone()).unwrap().pages().len(), 2);
+    assert_eq!(hayro_syntax::Pdf::new(ranged).unwrap().pages().len(), 2);
+}
+
+#[test]
+fn vector_slides_are_paths_and_text_without_a_page_image() {
+    let mut p = deck(1);
+    add(&mut p, 0, rect(900, 40.0, 300.0, ShapeFill::solid(ColorRef::rgb(Rgba::rgb(0x20, 0x60, 0xC0)))));
+    let grad = Gradient {
+        stops: vec![
+            GradientStop { pos: 0.0, color: ColorRef::rgb(Rgba::rgb(255, 0, 0)) },
+            GradientStop { pos: 1.0, color: ColorRef::rgb(Rgba::rgba(0, 0, 255, 128)) },
+        ],
+        shape: GradientShape::Linear { angle: 30.0, scaled: false },
+        flip: None,
+        rotate_with_shape: true,
+        tile: [0.0; 4],
+    };
+    add(&mut p, 0, rect(901, 300.0, 300.0, ShapeFill::Gradient(grad)));
+    let pdf = plain(&p, &opts(PageLayout::Slides));
+    assert!(images(&pdf).is_empty(), "{:?}", images(&pdf));
+    // Paths (filled), real text and a shading for the gradient.
+    assert!(count(&pdf, b"\nf\n") + count(&pdf, b" f\n") > 0);
+    assert!(count(&pdf, b"BT") > 0 && count(&pdf, b" Tf") > 0);
+    assert!(count(&pdf, b"/ShadingType 2") > 0);
+    // The raster mode draws the slide as one image the size of the page.
+    let raster = plain(&p, &PdfOptions { vector: false, ..opts(PageLayout::Slides) });
+    assert!(images(&raster).iter().any(|(w, _)| *w >= 600), "{:?}", images(&raster));
+}
+
+#[test]
+fn vector_text_is_extractable() {
+    let p = deck(1);
+    let pdf = plain(&p, &opts(PageLayout::Slides));
+    // The title's characters are mapped back to Unicode (UTF-16 hex in the ToUnicode map).
+    assert!(count(&pdf, b"begincmap") > 0);
+    for c in "Slide title".chars().filter(|c| !c.is_whitespace()) {
+        let hex = format!("<{:04X}>", c as u32);
+        assert!(count(&pdf, hex.as_bytes()) > 0, "{c}");
+    }
+    // No invisible layer: the text is drawn once.
+    assert_eq!(count(&pdf, b"3 Tr"), 0);
+}
+
+/// A gradient-filled run is drawn as outlines, over invisible text that keeps it searchable.
+#[test]
+fn gradient_text_stays_searchable() {
+    let mut p = deck(1);
+    let mut t = TextBody::from_text("Grand");
+    t.paragraphs[0].runs[0].props.size = Some(48.0);
+    t.paragraphs[0].runs[0].props.fill = Some(ShapeFill::Gradient(Gradient {
+        stops: vec![
+            GradientStop { pos: 0.0, color: ColorRef::rgb(Rgba::rgb(255, 0, 0)) },
+            GradientStop { pos: 1.0, color: ColorRef::rgb(Rgba::rgb(0, 0, 255)) },
+        ],
+        shape: GradientShape::Linear { angle: 0.0, scaled: false },
+        flip: None,
+        rotate_with_shape: true,
+        tile: [0.0; 4],
+    }));
+    add(
+        &mut p,
+        0,
+        Shape { id: ShapeId(905), xfrm: Some(Xfrm::new(100.0, 300.0, 600.0, 100.0)), text_box: true, text: Some(t), ..Default::default() },
+    );
+    let pdf = plain(&p, &opts(PageLayout::Slides));
+    // Letters the slide's own title ("Slide title") doesn't have.
+    for c in "Grn".chars() {
+        assert!(count(&pdf, format!("<{:04X}>", c as u32).as_bytes()) > 0, "{c}");
+    }
+}
+
+#[test]
+fn vector_pdf_is_much_smaller_than_raster() {
+    let mut p = deck(5);
+    add(&mut p, 1, rect(900, 40.0, 300.0, ShapeFill::solid(ColorRef::rgb(Rgba::rgb(0x20, 0x60, 0xC0)))));
+    let o = PdfOptions { dpi: 200.0, ..Default::default() };
+    let vector = export(&p, &o).expect("vector");
+    let raster = export(&p, &PdfOptions { vector: false, ..o }).expect("raster");
+    assert!(vector.len() * 5 < raster.len(), "vector {} raster {}", vector.len(), raster.len());
+}
+
+#[test]
+fn a_shadow_rasterizes_that_shape_only() {
+    let mut p = deck(1);
+    let mut sh = rect(900, 100.0, 300.0, ShapeFill::solid(ColorRef::rgb(Rgba::rgb(0xF0, 0x80, 0x20))));
+    sh.effects = Some(shadow());
+    sh.text = Some(TextBody::from_text("Shadowed"));
+    add(&mut p, 0, sh);
+    let pdf = plain(&p, &PdfOptions { dpi: 72.0, ..opts(PageLayout::Slides) });
+    let imgs = images(&pdf);
+    // One local raster (and its soft mask), far smaller than the 960 × 540 page.
+    assert!(!imgs.is_empty() && imgs.len() <= 2, "{imgs:?}");
+    assert!(imgs.iter().all(|(w, h)| *w > 200 && *w < 400 && *h < 250), "{imgs:?}");
+    // The shape's text stays text.
+    assert!(count(&pdf, format!("<{:04X}>", 'S' as u32).as_bytes()) > 0);
+    assert!(count(&pdf, format!("<{:04X}>", 'w' as u32).as_bytes()) > 0);
+}
+
+#[test]
+fn pattern_fills_rasterize_their_area_only() {
+    let mut p = deck(1);
+    let pat = deckcraft_model::style::PatternFill {
+        preset: "dkHorz".into(),
+        fg: ColorRef::rgb(Rgba::rgb(0x20, 0x20, 0x20)),
+        bg: ColorRef::rgb(Rgba::rgb(0xF0, 0xF0, 0xF0)),
+    };
+    add(&mut p, 0, rect(900, 100.0, 300.0, ShapeFill::Pattern(pat)));
+    let pdf = plain(&p, &PdfOptions { dpi: 72.0, ..opts(PageLayout::Slides) });
+    let imgs = images(&pdf);
+    assert!(!imgs.is_empty() && imgs.iter().all(|(w, h)| *w <= 201 && *h <= 101), "{imgs:?}");
+}
+
+#[test]
+fn jpeg_pictures_are_embedded_as_they_are() {
+    let mut p = deck(1);
+    let px: Vec<u8> = (0..64 * 48).flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 5) as u8, 128, 255]).collect();
+    let jpeg = deckcraft_render::Image { width: 64, height: 48, pixels: px }.to_jpeg(90);
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+    let media = p.add_media("photo.jpg", "image/jpeg", jpeg.clone()).expect("media");
+    let pic = Shape {
+        id: ShapeId(900),
+        xfrm: Some(Xfrm::new(100.0, 100.0, 320.0, 240.0)),
+        kind: ShapeKind::Picture { fill: PictureFill { media, crop: [0.1, 0.0, 0.0, 0.1], ..Default::default() } },
+        ..Default::default()
+    };
+    add(&mut p, 0, pic);
+    let pdf = plain(&p, &opts(PageLayout::Slides));
+    assert_eq!(count(&pdf, b"/DCTDecode"), 1);
+    assert_eq!(images(&pdf), vec![(64, 48)]);
+    // The file itself, byte for byte.
+    assert_eq!(count(&pdf, &jpeg[..64]), 1);
+    // Cropped: drawn under a clip.
+    assert!(count(&pdf, b"W n") + count(&pdf, b"W\nn") > 0);
+}
+
+/// A PNG whose header reads but whose data doesn't shows the missing-picture placeholder, not a hole.
+#[test]
+fn a_picture_that_cannot_be_decoded_draws_the_placeholder() {
+    let mut p = deck(1);
+    let empty = plain(&p, &opts(PageLayout::Slides));
+    let png = deckcraft_render::Image { width: 8, height: 8, pixels: vec![255; 8 * 8 * 4] }.to_png();
+    let media = p.add_media("broken.png", "image/png", png[..33].to_vec()).expect("media");
+    let pic = Shape {
+        id: ShapeId(900),
+        xfrm: Some(Xfrm::new(100.0, 100.0, 320.0, 240.0)),
+        kind: ShapeKind::Picture { fill: PictureFill { media, ..Default::default() } },
+        ..Default::default()
+    };
+    add(&mut p, 0, pic);
+    let pdf = plain(&p, &opts(PageLayout::Slides));
+    assert!(images(&pdf).is_empty());
+    assert!(pdf.len() > empty.len(), "the placeholder is drawn");
+}
+
+#[test]
+fn links_and_bookmarks_survive_vector_export() {
+    let mut p = deck(3);
+    let mut sh = rect(900, 40.0, 300.0, ShapeFill::solid(ColorRef::rgb(Rgba::rgb(0x20, 0x60, 0xC0))));
+    sh.click = Some(Hyperlink {
+        action: deckcraft_model::text::Action::Url { url: "https://example.org/deck".into() },
+        tooltip: String::new(),
+        highlight_click: false,
+        sound: None,
+        stop_sound: false,
+        zoom_return: None,
+    });
+    add(&mut p, 0, sh);
+    let mut next = rect(901, 300.0, 300.0, ShapeFill::solid(ColorRef::rgb(Rgba::rgb(0x20, 0xA0, 0x60))));
+    next.click = Some(Hyperlink {
+        action: deckcraft_model::text::Action::LastSlide,
+        tooltip: String::new(),
+        highlight_click: false,
+        sound: None,
+        stop_sound: false,
+        zoom_return: None,
+    });
+    add(&mut p, 0, next);
+    for layout in [PageLayout::Slides, PageLayout::Handouts { per_page: 6 }] {
+        let pdf = plain(&p, &opts(layout));
+        assert_eq!(count(&pdf, b"https://example.org/deck"), 1, "{layout:?}");
+        assert!(count(&pdf, b"/Subtype/Link") >= 2, "{layout:?}");
+        assert!(count(&pdf, b"/Outlines") > 0, "{layout:?}");
+        assert!(count(&pdf, b"Slide title 2") > 0, "{layout:?}");
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -123,15 +370,16 @@ fn text_layer_links_and_bookmarks_survive_serialization() {
     for (shape, action) in slide.shapes.iter_mut().zip([Action::Url { url: "https://example.com/deck".into() }, Action::Slide { slide: last }]) {
         shape.click = Some(Hyperlink { action, tooltip: "Link".into(), highlight_click: false, sound: None, stop_sound: false, zoom_return: None });
     }
-    for text_layer in [true, false] {
-        let bytes = export(&p, &PdfOptions { text_layer, ..opts(PageLayout::Slides) }).unwrap();
+    // Vector slides always carry real text; raster slides only with the text layer.
+    for (vector, text_layer) in [(false, true), (false, false), (true, false)] {
+        let bytes = export(&p, &PdfOptions { vector, text_layer, ..opts(PageLayout::Slides) }).unwrap();
         let pdf = hayro_syntax::Pdf::new(bytes.clone()).unwrap();
         let page = &pdf.pages()[0];
         let annotations = page.raw().get::<Array<'_>>(b"Annots").unwrap();
         assert_eq!(annotations.iter::<Dict<'_>>().count(), 2);
         let resources = page.raw().get::<Dict<'_>>(b"Resources").unwrap();
         let fonts = resources.get::<Dict<'_>>(b"Font");
-        assert_eq!(fonts.is_some_and(|fonts| !fonts.is_empty()), text_layer);
+        assert_eq!(fonts.is_some_and(|fonts| !fonts.is_empty()), vector || text_layer);
         let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
         let outlines = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
         let first = outlines.get::<Dict<'_>>(b"First").unwrap();
@@ -242,9 +490,12 @@ fn unembeddable_font_returns_error_instead_of_a_pdf_missing_text() {
         }
     }
     slide.shapes = vec![Shape { id: ShapeId(9000), xfrm: Some(Xfrm::new(20.0, 20.0, 500.0, 200.0)), text: Some(body), ..Default::default() }];
-    let error = export(&p, &opts(PageLayout::Slides)).unwrap_err();
-    assert!(matches!(error, PdfError::Write(_)));
-    assert!(error.to_string().contains("font could not be read for embedding"));
+    // Vector slides and the raster mode's text layer both report it.
+    for vector in [true, false] {
+        let error = export(&p, &PdfOptions { vector, ..opts(PageLayout::Slides) }).unwrap_err();
+        assert!(matches!(error, PdfError::Write(_)));
+        assert!(error.to_string().contains("font could not be read for embedding"), "vector {vector}: {error}");
+    }
     // Master text remains visible even when the optional slide text layer is off.
     // It must propagate the same embedding error through notes and handout pages.
     let mut header = ph(deckcraft_model::PhType::Header, 0.0, 0.0, 500.0, 40.0, "");
@@ -709,7 +960,7 @@ fn slides_share_one_backdrop_raster_and_keep_their_pixels() {
     /// The image XObjects the export stores, one entry per distinct object: the pages that draw
     /// it, its filters, color channel, alpha channel (the SMask) and pixel size.
     fn images(p: &Presentation) -> Vec<(Vec<usize>, Vec<hayro_syntax::Filter>, Vec<u8>, Option<Vec<u8>>, (u32, u32))> {
-        let bytes = export(p, &opts(PageLayout::Slides)).expect("export");
+        let bytes = export(p, &PdfOptions { vector: false, ..opts(PageLayout::Slides) }).expect("export");
         let pdf = hayro_syntax::Pdf::new(bytes).expect("pdf");
         let mut out: Vec<(String, Vec<usize>, Vec<hayro_syntax::Filter>, Vec<u8>, Option<Vec<u8>>, (u32, u32))> = Vec::new();
         for (n, page) in pdf.pages().iter().enumerate() {
@@ -864,6 +1115,113 @@ fn glyph_ranges_follow_shaping_clusters() {
     assert_eq!(glyph_text_ranges("αβγ", (3, 6), &[(5, 'γ'), (4, 'β'), (3, 'α')], 3), vec![4..6, 2..4, 0..2]);
 }
 
+/// A placeable WMF, 2 x 1 inch: a red rectangle over the left half.
+fn half_red_wmf() -> Vec<u8> {
+    fn rec(func: u16, params: &[i16]) -> Vec<u8> {
+        let mut v = ((3 + params.len()) as u32).to_le_bytes().to_vec();
+        v.extend(func.to_le_bytes());
+        for p in params {
+            v.extend(p.to_le_bytes());
+        }
+        v
+    }
+    let body = [rec(0x02FC, &[0, 0xFF, 0, 0]), rec(0x012D, &[0]), rec(0x041B, &[1440, 1440, 0, 0]), rec(0, &[])].concat();
+    let mut f = 0x9AC6_CDD7u32.to_le_bytes().to_vec();
+    f.extend(0u16.to_le_bytes());
+    for v in [0i16, 0, 2880, 1440] {
+        f.extend(v.to_le_bytes());
+    }
+    f.extend(1440u16.to_le_bytes());
+    f.extend(0u32.to_le_bytes());
+    f.extend(0u16.to_le_bytes());
+    let total = (f.len() + 18 + body.len()) / 2;
+    for v in [1u16, 9, 0x300] {
+        f.extend(v.to_le_bytes());
+    }
+    f.extend((total as u32).to_le_bytes());
+    f.extend(16u16.to_le_bytes());
+    f.extend(0u32.to_le_bytes());
+    f.extend(0u16.to_le_bytes());
+    f.extend(body);
+    f
+}
+
+/// What the renderer draws only as pixels (pattern fills, rectangle path gradients, text shadows,
+/// WMF pictures, colour emoji) exports as local images in a vector PDF: nothing panics, nothing is
+/// dropped, and the text around stays text.
+#[test]
+fn pixel_only_drawing_exports_as_local_images() {
+    use deckcraft_model::style::{PatternFill, Shadow};
+    let mut p = deck(1);
+    let pat = PatternFill { preset: "dkVert".into(), fg: ColorRef::rgb(Rgba::rgb(0x20, 0x20, 0x20)), bg: ColorRef::rgb(Rgba::rgb(0xF0, 0xF0, 0xF0)) };
+    add(&mut p, 0, rect(900, 40.0, 300.0, ShapeFill::Pattern(pat)));
+    let stops = vec![
+        GradientStop { pos: 0.0, color: ColorRef::rgb(Rgba::rgb(255, 0, 0)) },
+        GradientStop { pos: 1.0, color: ColorRef::rgb(Rgba::rgb(0, 0, 255)) },
+    ];
+    let path = Gradient {
+        stops,
+        shape: GradientShape::Path { path: "rect".into(), focus: [0.5, 0.5, 0.5, 0.5] },
+        flip: None,
+        rotate_with_shape: true,
+        tile: [0.0; 4],
+    };
+    add(&mut p, 0, rect(901, 260.0, 300.0, ShapeFill::Gradient(path)));
+    let mut text = Shape { id: ShapeId(902), xfrm: Some(Xfrm::new(480.0, 280.0, 440.0, 120.0)), text_box: true, ..Default::default() };
+    let mut body = TextBody::from_text("Shade \u{1F600} me");
+    body.paragraphs[0].runs[0].props.size = Some(40.0);
+    body.paragraphs[0].runs[0].props.shadow =
+        Some(Shadow { color: ColorRef::rgb(Rgba { r: 0, g: 0, b: 0, a: 160 }), blur: 4.0, dist: 4.0, ..shadow_of() });
+    text.text = Some(body);
+    add(&mut p, 0, text);
+    let media = p.add_media("image1.wmf", "image/x-wmf", half_red_wmf()).expect("media");
+    let pic = Shape {
+        id: ShapeId(903),
+        xfrm: Some(Xfrm::new(480.0, 420.0, 200.0, 100.0)),
+        kind: ShapeKind::Picture { fill: PictureFill { media, ..Default::default() } },
+        ..Default::default()
+    };
+    add(&mut p, 0, pic);
+    let pdf = plain(&p, &PdfOptions { dpi: 72.0, ..opts(PageLayout::Slides) });
+    let imgs = images(&pdf);
+    // Pattern, path gradient, text shadow, metafile (emoji when a colour font is installed),
+    // each a local image well under the page size, soft masks included.
+    assert!(imgs.len() >= 4, "{imgs:?}");
+    assert!(imgs.iter().all(|(w, h)| *w < 600 && *h < 300), "{imgs:?}");
+    for c in "Shademe".chars() {
+        assert!(count(&pdf, format!("<{:04X}>", c as u32).as_bytes()) > 0, "{c} is text");
+    }
+}
+
+fn shadow_of() -> Shadow {
+    shadow().outer_shadow.expect("shadow")
+}
+
+/// Upright glyphs in East Asian vertical text (`eaVert`) each turn about their own em box, which a
+/// PDF text run can't express: they are drawn as outlines over the same text, invisible, so the
+/// characters still search, select and copy.
+#[test]
+fn upright_vertical_text_is_outlines_over_invisible_text() {
+    let mut p = deck(1);
+    let mut sh = Shape { id: ShapeId(904), xfrm: Some(Xfrm::new(100.0, 40.0, 120.0, 400.0)), text_box: true, ..Default::default() };
+    let mut body = TextBody::from_text("一二三");
+    body.body.vert = Some(deckcraft_model::text::TextDir::EaVertical);
+    body.paragraphs[0].runs[0].props.size = Some(40.0);
+    sh.text = Some(body);
+    add(&mut p, 0, sh);
+    let pdf = plain(&p, &opts(PageLayout::Slides));
+    // The run's text, drawn fully transparent (the outlines carry the ink).
+    assert!(count(&pdf, b"/Type/ExtGState/ca 0>>") > 0, "an invisible text layer for the upright run");
+    for c in "一二三".chars() {
+        assert!(count(&pdf, format!("<{:04X}>", c as u32).as_bytes()) > 0, "{c} is text");
+    }
+    let mut q = deck(1);
+    let mut sh = Shape { id: ShapeId(905), xfrm: Some(Xfrm::new(100.0, 40.0, 400.0, 100.0)), text_box: true, ..Default::default() };
+    sh.text = Some(TextBody::from_text("一二三"));
+    add(&mut q, 0, sh);
+    assert_eq!(count(&plain(&q, &opts(PageLayout::Slides)), b"/Type/ExtGState/ca 0>>"), 0, "horizontal text is drawn as text");
+}
+
 #[test]
 fn raster_scale_caps_total_pixels_not_each_side() {
     // A huge square slide at 600 dpi would be 16,000 x 16,000 px (~1 GB RGBA) without the cap.
@@ -887,4 +1245,287 @@ fn huge_paper_and_long_notes_export_in_bounded_work() {
     Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text(&"ab ".repeat(20_000));
     let bytes = export(&p, &opts(PageLayout::Notes)).expect("export");
     assert!(bytes.starts_with(b"%PDF-"));
+}
+
+/// A deck whose first slide has `words` words of notes, under a notes master whose notes box
+/// has autofit `master`.
+fn notes_deck(words: usize, master: Option<deckcraft_model::text::AutoFit>) -> Presentation {
+    use deckcraft_model::PhType;
+    let mut p = deck(2);
+    p.notes_size = deckcraft_model::Size::new(612.0, 792.0);
+    let mut body = ph(PhType::Body, 72.0, 420.0, 468.0, 300.0, "");
+    if let Some(t) = body.text.as_mut() {
+        t.body.autofit = master;
+    }
+    p.notes_master = Some(Arc::new(deckcraft_model::Master {
+        shapes: vec![ph(PhType::SlideImage, 72.0, 54.0, 468.0, 320.0, ""), body, ph(PhType::SlideNum, 312.0, 750.0, 228.0, 30.0, "<#>")],
+        ..Default::default()
+    }));
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text(&"Notes that run long enough to need room. ".repeat(words / 8));
+    p
+}
+
+/// The page-space top of every glyph run laid out on a notes page.
+fn run_tops(page: &deckcraft_render::PlacedText) -> Vec<f64> {
+    page.layout.runs.iter().filter_map(|r| r.glyphs.first().map(|g| (page.transform * kurbo::Point::new(g.1, g.2 - r.size)).y)).collect()
+}
+
+/// Notes are drawn with their own formatting over the notes master's text styles: family, weight,
+/// slant, size and strikethrough, not one plain size in the app's own font (issues 4 and 8).
+#[test]
+fn notes_pages_draw_notes_with_their_own_formatting() {
+    use deckcraft_model::text::{Paragraph, Run, RunProps, Strike};
+    let families = FontDb::global().families();
+    let (a, b) = (families[0].clone(), families[families.len() - 1].clone());
+    let mut p = notes_deck(0, None);
+    let props = |f: &str| RunProps { font: Some(f.to_string()), ..Default::default() };
+    let para = Paragraph {
+        runs: vec![
+            Run::with("plain ", props(&a)),
+            Run::with("other family ", props(&b)),
+            Run::with("bold ", RunProps { bold: Some(true), ..props(&a) }),
+            Run::with("italic ", RunProps { italic: Some(true), ..props(&a) }),
+            Run::with("small ", RunProps { size: Some(7.0), ..props(&a) }),
+            Run::with("struck", RunProps { strike: Some(Strike::Single), ..props(&a) }),
+        ],
+        ..Default::default()
+    };
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody { paragraphs: vec![para], ..Default::default() };
+    let pages = notes_pages(&p, 0, (612.0, 792.0));
+    assert_eq!(pages.len(), 1);
+    let runs = &pages[0].layout.runs;
+    let run = |word: &str| {
+        let at = [("plain", 0), ("other", 6), ("bold", 19), ("italic", 24), ("small", 31), ("struck", 37)].iter().find(|w| w.0 == word).unwrap().1;
+        runs.iter().find(|r| r.chars.0 <= at && at < r.chars.1).unwrap_or_else(|| panic!("no run for {word}"))
+    };
+    let plain = run("plain");
+    assert_ne!(run("other").face.family, plain.face.family, "the run's own font family");
+    assert!(run("bold").fake_bold || run("bold").face.weight > plain.face.weight);
+    assert!(run("italic").fake_italic || run("italic").face.italic);
+    assert!(run("small").size < plain.size);
+    assert!(!pages[0].layout.decos.is_empty(), "the strikethrough is drawn");
+    // The notes master's text style sizes text that sets none.
+    let mut m = (**p.notes_master.as_ref().unwrap()).clone();
+    m.body_style.set(0, deckcraft_model::text::LevelStyle { run: RunProps { size: Some(30.0), ..Default::default() }, ..Default::default() });
+    p.notes_master = Some(Arc::new(m));
+    let bigger = notes_pages(&p, 0, (612.0, 792.0));
+    assert!(bigger[0].layout.runs.iter().find(|r| r.chars.0 == 0).unwrap().size > plain.size);
+}
+
+/// Notes that don't fit their box continue on extra pages without the slide, from the top of the
+/// page, unless the notes box shrinks text on overflow: the notes slide's own setting first,
+/// then the notes master's.
+#[test]
+fn long_notes_continue_on_extra_pages_or_shrink_as_their_box_says() {
+    use deckcraft_model::text::AutoFit;
+    let paper = (612.0, 792.0);
+    let shrink = AutoFit::Shrink { font_scale: None, line_reduction: 0.0 };
+    let p = notes_deck(900, None);
+    let (slide, area) = notes_frames(&p, paper);
+    let pages = notes_pages(&p, 0, paper);
+    assert!(pages.len() > 1, "long notes continue");
+    let first = run_tops(&pages[0]);
+    assert!(first.iter().all(|&y| y >= area.y0 - 1.0 && y < area.y1), "the first page's notes stay in the notes box");
+    for more in &pages[1..] {
+        let tops = run_tops(more);
+        assert!(!tops.is_empty());
+        assert!(tops.iter().cloned().fold(f64::INFINITY, f64::min) < slide.y1, "an extra page starts at the top, where the slide was");
+        assert!(tops.iter().all(|&y| y >= 0.0 && y < area.y1), "and stays on the page");
+    }
+    assert_eq!(notes_pages(&p, 1, paper).len(), 1, "short notes take one page");
+    // The extra pages are in the PDF, and the next slide's bookmark moves past them.
+    let bytes = export(&p, &opts(PageLayout::Notes)).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), pages.len() + 1);
+
+    // Shrink on overflow, from the notes master: one page, text smaller than at full size.
+    let shrunk = notes_pages(&notes_deck(900, Some(shrink)), 0, paper);
+    assert_eq!(shrunk.len(), 1);
+    assert!(!shrunk[0].layout.overflow);
+    assert!(shrunk[0].layout.font_scale < 1.0);
+    // The notes slide's own setting wins over the notes master's, either way.
+    let mut own_shrink = notes_deck(900, None);
+    Arc::make_mut(&mut own_shrink.slides[0]).notes.body.autofit = Some(shrink);
+    assert_eq!(notes_pages(&own_shrink, 0, paper).len(), 1);
+    let mut own_none = notes_deck(900, Some(shrink));
+    Arc::make_mut(&mut own_none.slides[0]).notes.body.autofit = Some(AutoFit::None);
+    assert!(notes_pages(&own_none, 0, paper).len() > 1);
+    // Notes too long even at the smallest scale continue on pages instead of running off the page,
+    // and each page carries only the paragraphs it draws, not the whole notes.
+    let mut extreme = notes_deck(0, Some(shrink));
+    let many = 3000;
+    Arc::make_mut(&mut extreme.slides[0]).notes = TextBody::from_text(&vec!["A short line of notes."; many].join("\n"));
+    assert_eq!(extreme.slides[0].notes.paragraphs.len(), many);
+    let pages = notes_pages(&extreme, 0, paper);
+    assert!(pages.len() > 1, "notes that cannot shrink to fit continue");
+    for page in &pages {
+        assert!(run_tops(page).iter().all(|&y| y >= 0.0 && y < paper.1), "and stay on the page");
+    }
+    let mut fixed = extreme.clone();
+    Arc::make_mut(&mut fixed.slides[0]).notes.body.autofit = Some(AutoFit::None);
+    let pages = notes_pages(&fixed, 0, paper);
+    assert!(pages.len() > 1);
+    let carried: usize = pages.iter().map(|pg| pg.body.paragraphs.len()).sum();
+    assert!(carried <= many + pages.len(), "{carried} paragraphs carried for {many}");
+    // Notes past the page cap are left out, not drawn below the last page.
+    Arc::make_mut(&mut fixed.slides[0]).notes = TextBody::from_text(&vec!["A short line of notes."; many * 3].join("\n"));
+    let pages = notes_pages(&fixed, 0, paper);
+    assert_eq!(pages.len(), super::MAX_NOTES_PAGES);
+    for page in &pages {
+        assert!(run_tops(page).iter().all(|&y| y >= 0.0 && y < paper.1), "capped notes stay on their pages");
+    }
+}
+
+/// Notes are drawn as the slide renderer draws text: list markers too, and a bold or italic the
+/// font has no face for, synthesized (an outline thickens, a shear slants).
+#[test]
+fn notes_draw_list_markers_and_synthetic_bold_and_italic() {
+    use deckcraft_model::text::{Bullet, ParaProps, Paragraph, Run, RunProps};
+    use hayro_syntax::content::ops::TypedInstruction;
+    let paper = (612.0, 792.0);
+    let with_notes = |paragraphs: Vec<Paragraph>| {
+        let mut p = notes_deck(0, None);
+        Arc::make_mut(&mut p.slides[0]).notes = TextBody { paragraphs, ..Default::default() };
+        p
+    };
+    let para = |text: &str, props: RunProps| Paragraph { runs: vec![Run::with(text, props)], ..Default::default() };
+    // Families with no bold, and no italic, face: their bold and italic are synthesized. The font
+    // database is shared, so a font another test adds that can't be embedded is passed over.
+    let synthesized = |bold: bool| {
+        FontDb::global()
+            .families()
+            .into_iter()
+            .find(|f| {
+                let props = RunProps { font: Some(f.clone()), bold: Some(bold), italic: Some(!bold), ..Default::default() };
+                notes_pages(&with_notes(vec![para("Aa", props)]), 0, paper).first().is_some_and(|pg| {
+                    pg.layout.runs.iter().any(|r| if bold { r.fake_bold } else { r.fake_italic })
+                        && pg.layout.runs.iter().all(|r| craft_pdf::write::font(r.face.data(), r.face.index(), None).is_ok())
+                })
+            })
+            .expect("a family without that face")
+    };
+    let (no_bold, no_italic) = (synthesized(true), synthesized(false));
+    let deck = |bullet: Option<Bullet>| {
+        with_notes(vec![
+            Paragraph { props: ParaProps { bullet: bullet.clone(), ..Default::default() }, ..para("first", RunProps::default()) },
+            Paragraph { props: ParaProps { bullet, ..Default::default() }, ..para("second", RunProps::default()) },
+            para("bold", RunProps { font: Some(no_bold.clone()), bold: Some(true), ..Default::default() }),
+            para("italic", RunProps { font: Some(no_italic.clone()), italic: Some(true), ..Default::default() }),
+        ])
+    };
+    // Per page: text-showing operators, whether text is filled and stroked, and whether a shear is set.
+    let ops = |p: &Presentation| {
+        let bytes = export(p, &opts(PageLayout::Notes)).unwrap();
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let (mut shows, mut stroked, mut sheared) = (0, false, false);
+        let mut it = pdf.pages()[0].typed_operations();
+        while let Some(op) = it.next() {
+            match op {
+                TypedInstruction::ShowText(_) | TypedInstruction::ShowTexts(_) => shows += 1,
+                TypedInstruction::TextRenderingMode(m) => stroked |= m.0.as_i64() == 2,
+                TypedInstruction::Transform(t) => sheared |= t.1.as_f64().abs() < 1e-6 && t.2.as_f64().abs() > 0.01,
+                _ => {}
+            }
+        }
+        (shows, stroked, sheared)
+    };
+    let (plain, _, _) = ops(&deck(None));
+    let (bulleted, stroked, sheared) = ops(&deck(Some(Bullet::Char { char: "•".into() })));
+    assert!(bulleted > plain, "list markers are drawn: {bulleted} text operators vs {plain} without");
+    assert!(stroked, "synthetic bold thickens the glyphs");
+    assert!(sheared, "synthetic italic slants them");
+}
+
+/// A line is cut onto a page whole: a subscript whose baseline sits below the line's bottom (large
+/// text, exact line spacing) stays on its line's page, and so do the line's underlines,
+/// strikethroughs and highlights.
+#[test]
+fn long_notes_keep_each_line_whole_across_pages() {
+    use deckcraft_model::text::{AutoFit, ParaProps, Paragraph, Run, RunProps, Spacing};
+    let mut p = notes_deck(0, Some(AutoFit::None));
+    let line = Paragraph {
+        props: ParaProps { line_spacing: Some(Spacing::Pts(14.0)), ..Default::default() },
+        runs: vec![
+            Run::with("A", RunProps::default()),
+            Run::with("2", RunProps { size: Some(24.0), baseline: Some(-0.25), underline: Some("sng".into()), ..Default::default() }),
+        ],
+        ..Default::default()
+    };
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody { paragraphs: vec![line.clone(); 200], ..Default::default() };
+    let pages = notes_pages(&p, 0, (612.0, 792.0));
+    assert!(pages.len() > 1);
+    for (n, page) in pages.iter().enumerate() {
+        let mut per_para: HashMap<usize, usize> = HashMap::new();
+        for r in &page.layout.runs {
+            *per_para.entry(r.para).or_default() += 1;
+        }
+        assert!(per_para.values().all(|&k| k == 2), "page {n}: a line split across pages: {per_para:?}");
+        let decorated: std::collections::HashSet<usize> = page.layout.decos.iter().map(|d| d.para).collect();
+        assert!(decorated.iter().all(|p| per_para.contains_key(p)), "page {n}: an underline left its line");
+        assert_eq!(decorated.len(), per_para.len(), "page {n}: every line keeps its underline");
+    }
+    // One paragraph of many such lines, with line breaks so each subscript sits under the last:
+    // each underline, strikethrough and highlight stays on its line's page.
+    let runs = [
+        Run::with("A ", RunProps::default()),
+        Run::with(
+            "2 ",
+            RunProps {
+                size: Some(24.0),
+                baseline: Some(-0.25),
+                underline: Some("sng".into()),
+                highlight: Some(deckcraft_model::ColorRef::rgb(deckcraft_model::Rgba::rgb(0xFF, 0xEE, 0x00))),
+                strike: Some(deckcraft_model::text::Strike::Single),
+                ..Default::default()
+            },
+        ),
+        Run { kind: deckcraft_model::text::RunKind::Break, ..Run::new("") },
+    ];
+    let long = Paragraph { props: line.props.clone(), runs: runs.iter().cycle().take(600).cloned().collect(), ..Default::default() };
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody { paragraphs: vec![long], ..Default::default() };
+    let paper = (612.0, 792.0);
+    let pages = notes_pages(&p, 0, paper);
+    assert!(pages.len() > 1);
+    let (slide, area) = notes_frames(&p, paper);
+    for (n, page) in pages.iter().enumerate() {
+        // Each decoration lies in its page's text area, as its line does: a highlight covers the
+        // line's box, and an underline may reach a little below it. On another line's page it
+        // would be a whole line outside.
+        let from = if n == 0 { area.y0 } else { slide.y0.min(area.y0) };
+        for d in &page.layout.decos {
+            let r = page.transform.transform_rect_bbox(d.rect);
+            let reach = if d.behind { 0.5 } else { 3.0 };
+            assert!(r.y0 >= from - reach && r.y1 <= area.y1 + reach, "page {n}: a decoration left its line's page: {r:?}");
+        }
+    }
+    let kinds = |behind: bool| pages.iter().flat_map(|pg| &pg.layout.decos).filter(|d| d.behind == behind).count();
+    assert!(kinds(true) > 0 && kinds(false) > 0, "highlights, underlines and strikethroughs are laid out");
+}
+
+/// A wavy underline in notes is drawn as a stroked zigzag, as on the slide, not a straight bar.
+#[test]
+fn notes_draw_wavy_underlines_as_zigzags() {
+    use deckcraft_model::text::{Paragraph, Run, RunProps};
+    use hayro_syntax::content::ops::TypedInstruction;
+    // Stroke operators, and line segments, on the notes page.
+    let ops = |underline: &str| {
+        let mut p = notes_deck(0, None);
+        let run = Run::with("underlined notes text", RunProps { underline: Some(underline.into()), ..Default::default() });
+        Arc::make_mut(&mut p.slides[0]).notes =
+            TextBody { paragraphs: vec![Paragraph { runs: vec![run], ..Default::default() }], ..Default::default() };
+        let pdf = hayro_syntax::Pdf::new(export(&p, &opts(PageLayout::Notes)).unwrap()).unwrap();
+        let (mut strokes, mut segments) = (0, 0);
+        let mut it = pdf.pages()[0].typed_operations();
+        while let Some(op) = it.next() {
+            match op {
+                TypedInstruction::StrokePath(_) => strokes += 1,
+                TypedInstruction::LineTo(_) => segments += 1,
+                _ => {}
+            }
+        }
+        (strokes, segments)
+    };
+    let (straight, wavy) = (ops("sng"), ops("wavy"));
+    assert!(wavy.0 > straight.0, "the wavy underline is stroked: {wavy:?} vs {straight:?}");
+    assert!(wavy.1 > straight.1 + 4, "along a zigzag: {wavy:?} vs {straight:?}");
 }

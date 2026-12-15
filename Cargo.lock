@@ -2578,6 +2578,7 @@ name = "deckcraft-pdf"
 version = "0.20.0"
 dependencies = [
  "craft-pdf",
+ "deckcraft-color",
  "deckcraft-fonts",
  "deckcraft-model",
  "deckcraft-render",
@@ -2621,6 +2622,7 @@ dependencies = [
  "deckcraft-geom",
  "deckcraft-model",
  "image",
+ "log",
  "quick-xml 0.41.0",
  "serde_json",
  "thiserror 2.0.21",
@@ -2632,12 +2634,14 @@ name = "deckcraft-render"
 version = "0.20.0"
 dependencies = [
  "craft-metafile",
+ "craft-svg",
  "deckcraft-anim",
  "deckcraft-color",
  "deckcraft-fonts",
  "deckcraft-geom",
  "deckcraft-model",
  "deckcraft-text",
+ "flate2",
  "image",
  "kurbo",
  "log",
