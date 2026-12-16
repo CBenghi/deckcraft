@@ -72,8 +72,8 @@ pub fn draw_text(ctx: &mut dyn Canvas, rctx: &Ctx, s: &Shape, body: &TextBody, m
 
 /// Add transient list markers to an editor layout, using the document's bullet glyphs or pictures.
 pub(crate) fn preview_empty_bullets(l: &mut deckcraft_text::TextLayout) {
-    l.picture_bullets.append(&mut l.empty_picture_bullets);
     l.show_math_placeholders = true;
+    l.picture_bullets.append(&mut l.empty_picture_bullets);
     for mut run in l.empty_bullets.drain(..) {
         run.color = Rgba::rgb(0xB3, 0xB3, 0xB3);
         run.alpha = 1.0;
