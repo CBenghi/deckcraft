@@ -138,6 +138,47 @@ mod svg_ext_scan_tests {
         let fixed = super::copy_svg_refs_onto_blips(&xml).expect("the fixable ext before the fragments keeps its fix");
         assert!(fixed.contains("<a:blip r:embed=\"rId5\""), "the svgBlip's reference is copied onto the blip");
     }
+
+    /// XML allows `'` as much as `"` to delimit an attribute value, and a writer is free to
+    /// choose: an extension and its `svgBlip` quoted with single quotes still get the reference
+    /// copied onto the blip — and a blip that references an image of its own keeps it.
+    #[test]
+    fn single_quoted_attributes_are_matched() {
+        let xml = "<a:blip><a:extLst><a:ext xmlns:asvg='http://schemas.microsoft.com/office/drawing/2016/SVG/main' uri='{96DAC541-7B7A-43D3-8B79-37D633B846F1}'><asvg:svgBlip r:embed='rId5'/></a:ext></a:extLst></a:blip>";
+        let fixed = super::copy_svg_refs_onto_blips(xml).expect("the single-quoted extension matches");
+        assert!(fixed.contains("<a:blip r:embed=\"rId5\""), "the svgBlip's reference is copied onto the blip: {fixed}");
+        // The guard holds: a blip that already references an image keeps its own reference.
+        let xml = xml.replace("<a:blip>", "<a:blip r:embed=\"rId9\">");
+        assert!(super::copy_svg_refs_onto_blips(&xml).is_none(), "the blip's own reference is not replaced");
+    }
+
+    /// A storm of self-closing SVG extensions — the review's probe — used to make every candidate
+    /// walk the part's rest twice; the scan skips self-closing extensions, and the fixable ext
+    /// before the storm keeps its fix.
+    #[test]
+    fn self_closing_ext_candidates_do_not_rescan_the_part() {
+        let head = "<a:blip><a:extLst><a:ext xmlns:asvg=\"http://schemas.microsoft.com/office/drawing/2016/SVG/main\" uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"><asvg:svgBlip r:embed=\"rId5\"/></a:ext></a:extLst></a:blip>";
+        let mut xml = String::from(head);
+        for _ in 0..200_000 {
+            xml.push_str("<a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"/>");
+        }
+        let fixed = super::copy_svg_refs_onto_blips(&xml).expect("the fixable ext before the storm keeps its fix");
+        assert!(fixed.contains("<a:blip r:embed=\"rId5\""), "the svgBlip's reference is copied onto the blip");
+    }
+
+    /// Extensions that never close: a part of open `<a:ext` candidates with no `</a:ext>` after
+    /// them used to make every candidate walk the part's rest; the closing tags are collected in
+    /// one pass, so each lookup is bounded and the fixable ext keeps its fix.
+    #[test]
+    fn ext_candidates_without_closing_tags_do_not_rescan_the_part() {
+        let head = "<a:blip><a:extLst><a:ext xmlns:asvg=\"http://schemas.microsoft.com/office/drawing/2016/SVG/main\" uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"><asvg:svgBlip r:embed=\"rId5\"/></a:ext></a:extLst></a:blip>";
+        let mut xml = String::from(head);
+        for _ in 0..200_000 {
+            xml.push_str("<a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\">");
+        }
+        let fixed = super::copy_svg_refs_onto_blips(&xml).expect("the fixable ext keeps its fix");
+        assert!(fixed.contains("<a:blip r:embed=\"rId5\""), "the svgBlip's reference is copied onto the blip");
+    }
 }
 
 /// Fix SVG-only pictures in PPTX bytes: when `<a:blip>` has no `r:embed` but its
@@ -204,20 +245,30 @@ fn fix_svg_blips(bytes: &[u8]) -> Result<Vec<u8>, PptxError> {
 /// enclosing `a:blip`, which is what the DrawingML reader takes as the picture's image. PowerPoint
 /// writes an SVG picture either as a blip with an `r:embed` of its own plus an `svgBlip` fallback,
 /// or as a blip with no `r:embed` whose image only the `svgBlip` references; the latter is what
-/// this fixes. The `a:ext` and the `svgBlip` may declare namespaces inline and list their
-/// attributes in any order, so the extension's `uri` and the reference are read from inside their
-/// tags rather than matched as fixed strings. Returns the rewritten XML, or `None` when there was
-/// nothing to copy.
+/// this fixes. The `a:ext` and the `svgBlip` may declare namespaces inline, list their
+/// attributes in any order and quote their values with `"` or `'`, so the extension's `uri` is
+/// matched in either quote style and the reference is read from inside the `svgBlip`'s tag.
+/// Returns the rewritten XML, or `None` when there was nothing to copy.
 fn copy_svg_refs_onto_blips(xml: &str) -> Option<String> {
     /// The element inside an SVG picture's `<a:ext>` that references the SVG.
     const SVG_BLIP: &str = "<asvg:svgBlip";
-    /// The SVG picture extension's `uri` attribute.
-    const URI: &str = "uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"";
+    /// The SVG picture extension's `uri` attribute, in either quote style: XML allows `"` or
+    /// `'` as the delimiter, and a writer is free to choose.
+    const URI_DQ: &str = "uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"";
+    const URI_SQ: &str = "uri='{96DAC541-7B7A-43D3-8B79-37D633B846F1}'";
 
     // The positions of the extension's `uri` attribute, so each candidate's check searches these
     // positions instead of rescanning its tag: a part may hold any number of `<a:ext` candidates,
     // and a rescan per candidate is quadratic in them.
-    let uris: Vec<usize> = xml.match_indices(URI).map(|(at, _)| at).collect();
+    let mut uris: Vec<usize> = xml.match_indices(URI_DQ).map(|(at, _)| at).collect();
+    uris.extend(xml.match_indices(URI_SQ).map(|(at, _)| at));
+    uris.sort_unstable();
+    // The part's `</a:ext>` closing tags and its `<asvg:svgBlip` and `<a:blip` start positions,
+    // each collected in one pass and read by lookup afterwards: a part may hold any number of
+    // `<a:ext` candidates, and a rescan per candidate is quadratic in them.
+    let closes = ext_closes(xml);
+    let svg_blips: Vec<usize> = xml.match_indices(SVG_BLIP).map(|(at, _)| at).collect();
+    let blips: Vec<usize> = xml.match_indices("<a:blip").map(|(at, _)| at).collect();
     // (insertion position, attribute text), one per SVG-only picture, in document order.
     let mut fixes: Vec<(usize, String)> = Vec::new();
     // The first `>` at or after the previous candidate: the end of its start tag, which serves
@@ -234,19 +285,27 @@ fn copy_svg_refs_onto_blips(xml: &str) -> Option<String> {
             }
         };
         known_tag_end = Some(tag_end);
+        // A self-closing `<a:ext … />` carries no content, so no svgBlip of its own can be
+        // copied from it; skipping it also keeps a part of them from walking the rest of the
+        // part per candidate.
+        if xml[..tag_end].trim_end().ends_with('/') {
+            continue;
+        }
         if !is_svg_ext(xml, ext_start, tag_end, &uris) {
             continue;
         }
-        // The svgBlip inside this ext, before the ext closes.
-        let ext_end = ext_close(xml, ext_start);
-        let Some(rel) = xml[ext_start..ext_end].find(SVG_BLIP) else { continue };
-        let blip_abs = ext_start + rel;
+        // The svgBlip inside this ext, before the ext closes: the ext ends at the first closing
+        // tag at or after its start, or at the document's end when none follows.
+        let ext_end = ext_end(&closes, ext_start, xml.len());
+        let first = svg_blips.partition_point(|&blip| blip < ext_start);
+        let Some(&blip_abs) = svg_blips.get(first).filter(|&&blip| blip + SVG_BLIP.len() <= ext_end) else { continue };
         // The svgBlip's start tag ends at its first `>`, and its image reference is an attribute
         // of that tag.
-        let Some(tag_end) = xml[blip_abs..ext_end].find('>') else { continue };
-        let Some((name, rid)) = image_ref_attr(&xml[blip_abs..blip_abs + tag_end]) else { continue };
+        let Some(rel) = xml[blip_abs..ext_end].find('>') else { continue };
+        let Some((name, rid)) = image_ref_attr(&xml[blip_abs..blip_abs + rel]) else { continue };
         // The nearest `a:blip` before it that has not closed yet.
-        let Some(blip_open) = xml[..blip_abs].rfind("<a:blip") else { continue };
+        let open = blips.partition_point(|&blip| blip < blip_abs);
+        let Some(&blip_open) = blips[..open].last() else { continue };
         if xml[blip_open..blip_abs].contains("</a:blip") {
             continue;
         }
@@ -279,27 +338,35 @@ fn copy_svg_refs_onto_blips(xml: &str) -> Option<String> {
 
 /// Whether the `<a:ext>` start tag at `at`, whose end the caller found at `tag_end`, is an SVG
 /// picture's: the tag name ends there (so `<a:extLst>` does not match) and its `uri` attribute —
-/// which may sit behind a namespace declaration, as writers are free to order attributes — is the
-/// SVG extension's. `uris` are the positions of that attribute in the part, in order.
+/// which may sit behind a namespace declaration, as writers are free to order attributes, and may
+/// be quoted with `"` or `'` — is the SVG extension's. `uris` are the positions of that attribute
+/// in the part, in order.
 fn is_svg_ext(xml: &str, at: usize, tag_end: usize, uris: &[usize]) -> bool {
     if !matches!(xml.as_bytes().get(at + "<a:ext".len()), Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'/') | Some(b'>')) {
         return false;
     }
     // The attribute lies inside the tag when the first occurrence at or after the tag's start
-    // does not reach past its end; the pattern holds no `>`, so a start at or before the end
+    // does not reach past its end; neither pattern holds a `>`, so a start at or before the end
     // cannot reach past it.
     let first = uris.partition_point(|&uri| uri < at);
     first < uris.len() && uris[first] <= tag_end
 }
 
-/// The `r:embed` or `r:link` relationship id in an `svgBlip` start tag, as (attribute name, id).
+/// The `r:embed` or `r:link` relationship id in an `svgBlip` start tag, as (attribute name,
+/// id). The value's delimiter may be `"` or `'` — XML allows either — and the id runs to the
+/// quote that opened it.
 fn image_ref_attr(tag: &str) -> Option<(&'static str, &str)> {
     for name in ["r:embed", "r:link"] {
-        let pat = format!("{name}=\"");
-        if let Some(start) = tag.find(&pat) {
-            let rest = &tag[start + pat.len()..];
-            if let Some(end) = rest.find('"') {
-                let rid = &rest[..end];
+        let mut from = 0;
+        while let Some(rel) = tag[from..].find(name) {
+            let at = from + rel;
+            from = at + name.len();
+            // The `=` and the opening quote follow the name; the id ends at the same quote.
+            let Some(rest) = tag[from..].strip_prefix('=') else { continue };
+            let Some(open) = rest.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') else { continue };
+            let id = &rest[1..];
+            if let Some(end) = id.find(open as char) {
+                let rid = &id[..end];
                 if !rid.is_empty() {
                     return Some((name, rid));
                 }
@@ -309,21 +376,31 @@ fn image_ref_attr(tag: &str) -> Option<(&'static str, &str)> {
     None
 }
 
-/// The byte just past the `>` of the `<a:ext>` closing tag at or after `from`: `</a:ext>` may
-/// carry whitespace before its `>`, and `</a:extLst>` must not match. The document's end when no
-/// such closing tag follows, so the search for an extension's content stays bounded per extension.
-fn ext_close(xml: &str, from: usize) -> usize {
-    let mut i = from;
+/// The part's `<a:ext>` closing tags, as (start, end) pairs in document order: `</a:ext>` may
+/// carry whitespace before its `>`, and `</a:extLst>` must not match. Collected in one pass so
+/// each candidate's search for its extension's end is a lookup, not a rescan of the part's rest.
+fn ext_closes(xml: &str) -> Vec<(usize, usize)> {
+    let mut closes = Vec::new();
+    let mut i = 0;
     while let Some(rel) = xml[i..].find("</a:ext") {
         let at = i + rel;
         let after = at + "</a:ext".len();
         let ws = xml[after..].bytes().take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).count();
         if xml.as_bytes().get(after + ws) == Some(&b'>') {
-            return after + ws + 1;
+            closes.push((at, after + ws + 1));
         }
         i = after;
     }
-    xml.len()
+    closes
+}
+
+/// The byte just past the `>` of the `<a:ext>` closing tag at or after `from`, looked up in
+/// `closes`: the document's end (`len`) when no such closing tag follows, so a part whose
+/// extensions never close costs one pass to collect the closing tags and a lookup per candidate.
+/// A closing tag straddling `from` does not count.
+fn ext_end(closes: &[(usize, usize)], from: usize, len: usize) -> usize {
+    let first = closes.partition_point(|&(start, _)| start < from);
+    if first < closes.len() { closes[first].1 } else { len }
 }
 
 /// Checks `ppt/presentation.xml` for > 10,000 slide-list entries (refused instead of truncated)
@@ -1523,15 +1600,21 @@ mod group_fill_roundtrip_tests {
 
 #[cfg(test)]
 mod ext_close_tests {
-    use super::ext_close;
+    use super::{ext_closes, ext_end};
 
     #[test]
     fn the_ext_closing_tag_ends_at_its_bracket_and_extlst_does_not_match() {
-        assert_eq!(ext_close("x</a:ext>y", 0), 9, "one past the closing bracket");
-        assert_eq!(ext_close("x</a:ext  \t>y", 0), 12, "whitespace before the bracket is part of the tag");
-        assert_eq!(ext_close("x</a:extLst>y", 0), 13, "</a:extLst> is not </a:ext>, so the search runs on");
-        assert_eq!(ext_close("unclosed", 0), 8, "an extension that never closes ends the document");
-        assert_eq!(ext_close("a</a:ext>b</a:ext>c", 0), 9, "the first closing tag wins");
-        assert_eq!(ext_close("a</a:ext>b</a:ext>c", 2), 18, "a tag straddling `from` does not count");
+        let xml = "x</a:ext>y";
+        assert_eq!(ext_end(&ext_closes(xml), 0, xml.len()), 9, "one past the closing bracket");
+        let xml = "x</a:ext  \t>y";
+        assert_eq!(ext_end(&ext_closes(xml), 0, xml.len()), 12, "whitespace before the bracket is part of the tag");
+        let xml = "x</a:extLst>y";
+        assert!(ext_closes(xml).is_empty(), "</a:extLst> is not </a:ext>, so the search runs on");
+        assert_eq!(ext_end(&ext_closes(xml), 0, xml.len()), 13, "the search runs on to the document's end");
+        let xml = "unclosed";
+        assert_eq!(ext_end(&ext_closes(xml), 0, xml.len()), 8, "an extension that never closes ends the document");
+        let xml = "a</a:ext>b</a:ext>c";
+        assert_eq!(ext_end(&ext_closes(xml), 0, xml.len()), 9, "the first closing tag wins");
+        assert_eq!(ext_end(&ext_closes(xml), 2, xml.len()), 18, "a tag straddling `from` does not count");
     }
 }
