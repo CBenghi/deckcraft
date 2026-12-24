@@ -1231,7 +1231,7 @@ mod tests {
         s.execute("slide.new", &json!({"layout": "titleAndContent", "title": "T", "body": "One\nTwo"})).expect("new slide");
         let st = s.doc_mut().expect("doc");
         let slide_index = st.selection.slide;
-        let master = super::current_master(&st.doc, &st.selection);
+        let master = super::master_of(&st.doc, slide_index);
         let target = super::find_layout(&st.doc, &json!("pictureWithCaption"), master).expect("layout");
         let doc = std::sync::Arc::make_mut(&mut st.doc);
         for m in &mut doc.masters {
