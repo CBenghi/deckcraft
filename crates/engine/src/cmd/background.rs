@@ -175,9 +175,7 @@ fn remove_background(s: &mut Session, p: &Value) -> Result<Value> {
                 && let ShapeKind::Picture { fill } = &mut sh.kind
             {
                 fill.media = media;
-                // The processed PNG replaces the picture, and a stale SVG alternative would
-                // still show the background just removed: exporting it back alongside the PNG
-                // leaves the saved picture with conflicting background states, so it goes.
+                // The rewritten bitmap no longer matches the retained vector.
                 fill.svg = None;
             }
         }

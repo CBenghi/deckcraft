@@ -189,11 +189,12 @@ pub fn circle_gradient(focus: [f64; 4], bounds: Rect, tile: Rect, stops: Vec<(f3
 }
 
 /// Draw a picture fill into `bounds` (shape-local) honouring crop and stretch/tile modes; an animated
-/// GIF shows its frame at `gif_time` seconds.
-pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, bounds: Rect, m: Affine, gif_time: Option<f64>) {
+/// GIF shows its frame at `gif_time` seconds. Returns false when the picture is missing or can't
+/// be decoded (a placeholder box is drawn instead).
+pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, bounds: Rect, m: Affine, gif_time: Option<f64>) -> bool {
     let Some(item) = pres.media(pf.media) else {
         canvas::missing_picture(ctx, bounds);
-        return;
+        return false;
     };
     let fallback = ctx.fallback();
     let px_scale = crate::scale_of(m) * fallback.map_or(1.0, |f| f.scale);
@@ -225,21 +226,21 @@ pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, boun
             let frame = gif_time.and_then(|t| images::gif_pixmap(&item.data, &pf.adjust, t));
             let Some(pm) = frame.or_else(|| images::decode_for(&item.data, want, &pf.adjust)) else {
                 canvas::missing_picture(ctx, bounds);
-                return;
+                return false;
             };
             CanvasImage { width: pm.width() as f64, height: pm.height() as f64, pixmap: Some(pm), encoded: None }
         }
     };
     let (iw, ih) = (image.width, image.height);
     if iw < 1.0 || ih < 1.0 {
-        return;
+        return false;
     }
     let alpha = pf.alpha.unwrap_or(1.0).clamp(0.0, 1.0);
     if let PictureMode::Tile { sx, sy, tx, ty, flip, align } = &pf.mode {
         // The tile's size: the picture's own size (96 dpi) scaled. A scale of zero or less draws
         // nothing, as in PowerPoint.
         if !(*sx > 0.0 && *sy > 0.0 && sx.is_finite() && sy.is_finite()) {
-            return;
+            return true;
         }
         let (nw, nh) = images::natural_size(&item.data).unwrap_or((iw, ih));
         // PowerPoint draws the tile at a whole number of output pixels.
@@ -250,7 +251,7 @@ pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, boun
         let snap = |v: f64, k: f64| (v * k).round().max(1.0) / k;
         let (tile_w, tile_h) = (snap(nw * 0.75 * sx, kx), snap(nh * 0.75 * sy, ky));
         if !(tile_w > 1e-6 && tile_h > 1e-6 && tile_w.is_finite() && tile_h.is_finite()) {
-            return;
+            return true;
         }
         let o = tile_origin(bounds, align, (tile_w, tile_h), (*tx, *ty));
         let (mirror_x, mirror_y) = (matches!(flip.as_str(), "x" | "xy"), matches!(flip.as_str(), "y" | "xy"));
@@ -274,7 +275,7 @@ pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, boun
             if alpha < 0.999 {
                 px.pop_layer();
             }
-            return;
+            return true;
         }
         // Vector canvases: one picture per tile covering `bounds` (the caller clips), mirrored
         // tiles drawn flipped; past a few thousand tiles the fill is rasterized instead.
@@ -305,7 +306,7 @@ pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, boun
                 v.pop_layer();
             };
             canvas::pixels(ctx, area, &mut { tile });
-            return;
+            return true;
         }
         for j in j0..=j1 {
             for i in i0..=i1 {
@@ -320,9 +321,10 @@ pub fn picture(ctx: &mut dyn Canvas, pres: &Presentation, pf: &PictureFill, boun
                 draw_image(ctx, &image, iw, ih, r, m * flip, alpha);
             }
         }
-        return;
+        return true;
     }
     draw_image(ctx, &image, iw, ih, dest, m, alpha);
+    true
 }
 
 /// `fill`, with a tiled picture's tile size and offset moved from points to shape units, given
@@ -394,7 +396,8 @@ fn draw_image(ctx: &mut dyn Canvas, image: &CanvasImage, iw: f64, ih: f64, dest:
     ctx.draw_image(image, alpha);
 }
 
-/// The speaker / film glyph on audio and video objects without a poster.
+/// The speaker / film glyph on audio and video objects without a picture of their own (and on audio
+/// whose picture cannot be drawn).
 pub fn media_glyph(ctx: &mut dyn Canvas, video: bool, b: Rect) {
     let s = b.width().min(b.height());
     let c = b.center();
