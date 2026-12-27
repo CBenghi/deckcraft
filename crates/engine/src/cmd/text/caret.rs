@@ -1060,7 +1060,7 @@ mod outline_tests {
     fn editing_inside_an_outline_field_or_equation_only_converts_the_edited_run() {
         use deckcraft_model::text::{Run, RunKind};
         let field = RunKind::Field { field: "datetime".into() };
-        let math = RunKind::Math { omml: "<m:oMath/>".into() };
+        let math = RunKind::Math { omml: "<m:oMath/>".into(), math: Default::default(), display: false };
         for (kind, old, new, kept) in [(field.clone(), "12/10/2026", "12/10/2027", math.clone()), (math, "α+β", "α−β", field)] {
             let mut body = super::TextBody::from_text(old);
             let line = &mut body.paragraphs[0];
